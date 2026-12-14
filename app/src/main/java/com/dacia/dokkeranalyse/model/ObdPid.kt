@@ -72,3 +72,57 @@ data class ProbeCandidateResult(
     val decodedTempC: Double?,
     val isSuccess: Boolean
 )
+
+data class DtcScanSnapshot(
+    val phase: String,
+    val timestampIso: String,
+    val obdStoredCodes: List<String> = emptyList(),
+    val obdPendingCodes: List<String> = emptyList(),
+    val engineUdsRaw: String = "",
+    val engineUdsCodes: List<String> = emptyList(),
+    val uchUdsRaw: String = "",
+    val uchUdsCodes: List<String> = emptyList()
+) {
+    val totalUniqueCodes: Int
+        get() = (obdStoredCodes + obdPendingCodes + engineUdsCodes + uchUdsCodes).toSet().size
+
+    fun toShortSummary(): String {
+        val all = (obdStoredCodes + obdPendingCodes + engineUdsCodes + uchUdsCodes).distinct()
+        return if (all.isEmpty()) "None detected" else all.joinToString(", ")
+    }
+}
+
+data class DriveEventRecord(
+    val timestampIso: String,
+    val elapsedSeconds: Long,
+    val code: String,
+    val label: String
+)
+
+data class SavedDriveLog(
+    val fileName: String,
+    val internalFilePath: String,
+    val publicDisplayPath: String,
+    val createdAtDisplay: String,
+    val durationSeconds: Long,
+    val sampleCount: Int,
+    val eventCount: Int,
+    val dtcSummary: String,
+    val sizeKb: Long
+)
+
+data class DriveLoggingState(
+    val isLogging: Boolean = false,
+    val isScanningDtcs: Boolean = false,
+    val statusNote: String = "Ready — Connect OBD2 adapter and tap Start Logging",
+    val activeFileName: String? = null,
+    val startedAtMs: Long = 0L,
+    val elapsedSeconds: Long = 0L,
+    val sampleCount: Int = 0,
+    val lastEventLabel: String? = null,
+    val eventHistory: List<DriveEventRecord> = emptyList(),
+    val startDtcSnapshot: DtcScanSnapshot? = null,
+    val endDtcSnapshot: DtcScanSnapshot? = null,
+    val lastSavedLog: SavedDriveLog? = null,
+    val isReconnecting: Boolean = false
+)

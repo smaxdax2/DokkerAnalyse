@@ -6,7 +6,9 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import com.dacia.dokkeranalyse.domain.DtcParser
 import com.dacia.dokkeranalyse.model.BluetoothDeviceItem
+import com.dacia.dokkeranalyse.model.DtcScanSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,6 +17,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
@@ -202,7 +206,13 @@ class Elm327BluetoothManager(context: Context) {
                 activeInitCommand = cleanInit
             }
 
-            val response = sendCommandRawInternal(cleanPid, 1000L)
+            var response = sendCommandRawInternal(cleanPid, 1000L)
+            // If diagnostic session timed out mid-drive (7F negative response on Mode 22), re-open session once and retry
+            if (cleanPid.startsWith("22") && cleanInit.isNotEmpty() && response.replace(" ", "").startsWith("7F")) {
+                val reInitResp = sendCommandRawInternal(cleanInit, 650L)
+                onLog?.invoke(cleanInit, reInitResp, reInitResp.startsWith("7F"))
+                response = sendCommandRawInternal(cleanPid, 1000L)
+            }
             val isErr = response.contains("NO DATA") ||
                 response.contains("ERROR") ||
                 response.contains("UNABLE") ||
@@ -210,6 +220,95 @@ class Elm327BluetoothManager(context: Context) {
             onLog?.invoke(cleanPid, response, isErr)
             response
         }
+    }
+
+    /**
+     * Performs a safe read-only DTC (fault code) scan across:
+     * 1. Engine ECU 7E0/7E8: OBD2 Mode 03 (Stored), Mode 07 (Pending), and Renault UDS 1902FF (fallback KWP 17FF00)
+     * 2. UCH / BCM 745/765: UDS 1902FF (captures silent cabin/A/C/evaporator faults)
+     */
+    suspend fun scanAllDtcs(
+        phase: String,
+        onLog: ((cmd: String, resp: String, isError: Boolean) -> Unit)? = null
+    ): DtcScanSnapshot = withContext(Dispatchers.IO) {
+        commandMutex.withLock {
+            val isoNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).format(Date())
+
+            // 1. Target Engine ECU (7E0 / 7E8)
+            switchHeaderInternal("7E0", "7E8", onLog)
+
+            val resp03 = sendCommandRawInternal("03", 1200L)
+            onLog?.invoke("7E0>03", resp03, resp03.contains("ERROR"))
+            val storedObd = DtcParser.parseStandardObdDtcs(resp03, "43")
+
+            val resp07 = sendCommandRawInternal("07", 1200L)
+            onLog?.invoke("7E0>07", resp07, resp07.contains("ERROR"))
+            val pendingObd = DtcParser.parseStandardObdDtcs(resp07, "47")
+
+            // Open K9K 10C0 diagnostic session for manufacturer DTCs
+            val init7e0 = sendCommandRawInternal("10C0", 700L)
+            onLog?.invoke("7E0>10C0", init7e0, init7e0.startsWith("7F"))
+            activeInitCommand = "10C0"
+
+            var engUdsResp = sendCommandRawInternal("1902FF", 1500L)
+            onLog?.invoke("7E0>1902FF", engUdsResp, engUdsResp.startsWith("7F"))
+            var engUdsCodes = DtcParser.parseUds1902Dtcs(engUdsResp)
+            if (engUdsResp.replace(" ", "").startsWith("7F") || engUdsResp.contains("NO DATA")) {
+                val kwpResp = sendCommandRawInternal("17FF00", 1500L)
+                onLog?.invoke("7E0>17FF00", kwpResp, kwpResp.startsWith("7F"))
+                if (!kwpResp.replace(" ", "").startsWith("7F") && !kwpResp.contains("NO DATA")) {
+                    engUdsResp = kwpResp
+                    engUdsCodes = DtcParser.parseKwp17Dtcs(kwpResp)
+                }
+            }
+
+            // 2. Target UCH / T4_VS_BCM (745 / 765) for silent cabin/evaporator faults
+            switchHeaderInternal("745", "765", onLog)
+            val init745 = sendCommandRawInternal("1003", 700L)
+            onLog?.invoke("745>1003", init745, init745.startsWith("7F"))
+            activeInitCommand = "1003"
+
+            val uchUdsResp = sendCommandRawInternal("1902FF", 1500L)
+            onLog?.invoke("745>1902FF", uchUdsResp, uchUdsResp.startsWith("7F"))
+            val uchUdsCodes = DtcParser.parseUds1902Dtcs(uchUdsResp)
+
+            // Switch back to 7E0 / 7E8 ready for live driving telemetry
+            switchHeaderInternal("7E0", "7E8", onLog)
+            activeInitCommand = ""
+
+            DtcScanSnapshot(
+                phase = phase,
+                timestampIso = isoNow,
+                obdStoredCodes = storedObd,
+                obdPendingCodes = pendingObd,
+                engineUdsRaw = engUdsResp,
+                engineUdsCodes = engUdsCodes,
+                uchUdsRaw = uchUdsResp,
+                uchUdsCodes = uchUdsCodes
+            )
+        }
+    }
+
+    private suspend fun switchHeaderInternal(
+        cleanTx: String,
+        cleanRx: String,
+        onLog: ((cmd: String, resp: String, isError: Boolean) -> Unit)?
+    ) {
+        if (cleanTx == activeTxHeader && cleanRx == activeRxHeader) return
+        val headerCmds = listOf(
+            "ATSH$cleanTx",
+            "ATCRA$cleanRx",
+            "ATFCSH$cleanTx",
+            "ATFCSD300000",
+            "ATFCSM1"
+        )
+        for (hCmd in headerCmds) {
+            val hResp = sendCommandRawInternal(hCmd, 350L)
+            onLog?.invoke(hCmd, hResp, false)
+        }
+        activeTxHeader = cleanTx
+        activeRxHeader = cleanRx
+        activeInitCommand = ""
     }
 
     suspend fun sendRawCommand(

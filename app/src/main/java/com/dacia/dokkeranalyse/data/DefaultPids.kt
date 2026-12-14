@@ -126,6 +126,42 @@ object DefaultPids {
             isPrimaryEvaporator = false
         ),
         ObdPid(
+            id = "vehicle_speed",
+            name = "Vehicle Speed",
+            shortName = "Speed",
+            description = "Vehicle speed via Mode 010D. Crucial for separating low-speed radiator fan resistor failures from highway airflow cooling.",
+            category = PidCategory.ENGINE,
+            txHeader = "7E0",
+            rxHeader = "7E8",
+            initCommand = "",
+            modeAndPid = "010D",
+            formula = "A",
+            unit = "km/h",
+            minValue = 0f,
+            maxValue = 180f,
+            decimals = 0,
+            enabled = true,
+            isPrimaryEvaporator = false
+        ),
+        ObdPid(
+            id = "engine_load",
+            name = "Calculated Engine Load",
+            shortName = "Load",
+            description = "Engine load via Mode 0104. Identifies normal wide-open-throttle A/C cutouts during hard acceleration.",
+            category = PidCategory.ENGINE,
+            txHeader = "7E0",
+            rxHeader = "7E8",
+            initCommand = "",
+            modeAndPid = "0104",
+            formula = "A*100/255",
+            unit = "%",
+            minValue = 0f,
+            maxValue = 100f,
+            decimals = 0,
+            enabled = true,
+            isPrimaryEvaporator = false
+        ),
+        ObdPid(
             id = "battery_voltage",
             name = "System Voltage (OBD2 ATRV)",
             shortName = "Voltage",
@@ -158,7 +194,7 @@ object DefaultPids {
             minValue = 0f,
             maxValue = 1800f,
             decimals = 0,
-            enabled = true,
+            enabled = false,
             isPrimaryEvaporator = false
         ),
         ObdPid(

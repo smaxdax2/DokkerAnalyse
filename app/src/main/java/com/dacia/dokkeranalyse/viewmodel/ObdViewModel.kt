@@ -5,14 +5,19 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dacia.dokkeranalyse.bluetooth.Elm327BluetoothManager
 import com.dacia.dokkeranalyse.data.DefaultPids
+import com.dacia.dokkeranalyse.data.DriveLogManager
 import com.dacia.dokkeranalyse.data.PidRepository
 import com.dacia.dokkeranalyse.domain.FormulaEvaluator
 import com.dacia.dokkeranalyse.model.BluetoothDeviceItem
 import com.dacia.dokkeranalyse.model.ConnectionState
+import com.dacia.dokkeranalyse.model.DriveLoggingState
+import com.dacia.dokkeranalyse.model.DtcScanSnapshot
 import com.dacia.dokkeranalyse.model.ObdPid
 import com.dacia.dokkeranalyse.model.PidReading
 import com.dacia.dokkeranalyse.model.ProbeCandidateResult
+import com.dacia.dokkeranalyse.model.SavedDriveLog
 import com.dacia.dokkeranalyse.model.TerminalLogEntry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,16 +26,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.sin
 
 class ObdViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = PidRepository(application.applicationContext)
     private val btManager = Elm327BluetoothManager(application.applicationContext)
+    private val driveLogManager = DriveLogManager(application.applicationContext)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -61,30 +70,44 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     private val _isProbing = MutableStateFlow(false)
     val isProbing: StateFlow<Boolean> = _isProbing.asStateFlow()
 
+    private val _driveLogState = MutableStateFlow(DriveLoggingState())
+    val driveLogState: StateFlow<DriveLoggingState> = _driveLogState.asStateFlow()
+
+    private val _recentDriveLogs = MutableStateFlow<List<SavedDriveLog>>(emptyList())
+    val recentDriveLogs: StateFlow<List<SavedDriveLog>> = _recentDriveLogs.asStateFlow()
+
     private var pollingJob: Job? = null
+    private var timerJob: Job? = null
+    private var lastConnectedDevice: BluetoothDeviceItem? = null
     private var logCounter = 0L
     private var demoTick = 0.0
-    private var evapFailoverIndex = 0
-    private var evapLocked = false
 
     init {
         _pids.value = repository.loadPids()
         refreshPairedDevices()
+        refreshRecentDriveLogs()
     }
 
     fun refreshPairedDevices() {
         _pairedDevices.value = btManager.getPairedDevices()
     }
 
+    fun refreshRecentDriveLogs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val logs = driveLogManager.listRecentLogs()
+            _recentDriveLogs.value = logs
+        }
+    }
+
     fun getLastSavedDeviceAddress(): String? = repository.getLastDeviceAddress()
 
     fun connectToDevice(device: BluetoothDeviceItem) {
         pollingJob?.cancel()
+        lastConnectedDevice = device
         viewModelScope.launch {
             _connectionState.value = ConnectionState.CONNECTING
             _connectedDeviceName.value = device.name
             _statusMessage.value = "Connecting to ${device.name} (${device.address})..."
-            evapLocked = false
 
             val result = btManager.connectAndInitialize(
                 address = device.address,
@@ -95,7 +118,12 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess = { adapterVer ->
                     repository.saveLastDeviceAddress(device.address)
                     _connectionState.value = ConnectionState.CONNECTED
-                    _statusMessage.value = "Connected ($adapterVer) — Dokker 8212/ABO (K9K 612)"
+                    _statusMessage.value = "Connected ($adapterVer) — Ready to Log"
+                    if (!_driveLogState.value.isLogging) {
+                        _driveLogState.update {
+                            it.copy(statusNote = "Connected — Tap START LOGGING before driving")
+                        }
+                    }
                     startPollingLoop()
                 },
                 onFailure = { err ->
@@ -111,38 +139,215 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
         pollingJob?.cancel()
         viewModelScope.launch {
             btManager.disconnect()
+            demoTick = 0.0
             _connectionState.value = ConnectionState.DEMO_MODE
             _connectedDeviceName.value = "Simulated Dokker 1.5 dCi (8212/ABO)"
-            _statusMessage.value = "Demo Simulation Active — Simulating A/C evaporator cooling & icing cycle"
+            _statusMessage.value = "Demo Mode Active — Simulating 5-min A/C cycle"
+            if (!_driveLogState.value.isLogging) {
+                _driveLogState.update {
+                    it.copy(statusNote = "Demo Mode — Tap START LOGGING to test CSV export & Gemini Share")
+                }
+            }
             appendLog("DEMO", "Started Dacia Dokker 1.5 dCi (8212/ABO) A/C simulation", false)
             startDemoLoop()
         }
     }
 
     fun disconnect() {
+        if (_driveLogState.value.isLogging) {
+            stopDriveLogging()
+        }
         pollingJob?.cancel()
         viewModelScope.launch {
             btManager.disconnect()
             _connectionState.value = ConnectionState.DISCONNECTED
             _connectedDeviceName.value = null
             _statusMessage.value = "Disconnected"
+            _driveLogState.update {
+                it.copy(
+                    isReconnecting = false,
+                    statusNote = "Disconnected — Connect OBD2 adapter to start a drive log"
+                )
+            }
         }
     }
+
+    // --- Drive Session Logging ---
+
+    fun startDriveLogging() {
+        val conn = _connectionState.value
+        if (conn != ConnectionState.CONNECTED && conn != ConnectionState.DEMO_MODE) return
+        if (_driveLogState.value.isLogging || _driveLogState.value.isScanningDtcs) return
+
+        viewModelScope.launch {
+            _driveLogState.update {
+                it.copy(
+                    isScanningDtcs = true,
+                    statusNote = "Scanning Engine (7E0) & UCH (745) fault codes before drive...",
+                    endDtcSnapshot = null,
+                    eventHistory = emptyList(),
+                    lastEventLabel = null
+                )
+            }
+
+            val startDtc = withContext(Dispatchers.IO) {
+                if (conn == ConnectionState.CONNECTED) {
+                    runCatching {
+                        btManager.scanAllDtcs("START") { c, r, err -> appendLog(c, r, err) }
+                    }.getOrNull()
+                } else {
+                    delay(400L)
+                    DtcScanSnapshot(
+                        phase = "START",
+                        timestampIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).format(Date()),
+                        engineUdsRaw = "5902FF (DEMO)",
+                        uchUdsRaw = "5902FF (DEMO)"
+                    )
+                }
+            }
+
+            val fileName = withContext(Dispatchers.IO) {
+                driveLogManager.startSession(startDtc)
+            }
+
+            val nowMs = System.currentTimeMillis()
+            _driveLogState.update {
+                it.copy(
+                    isLogging = true,
+                    isScanningDtcs = false,
+                    activeFileName = fileName,
+                    startedAtMs = nowMs,
+                    elapsedSeconds = 0L,
+                    sampleCount = 0,
+                    startDtcSnapshot = startDtc,
+                    statusNote = "Recording live data (~1 Hz) — Drive safely and tap markers when A/C changes"
+                )
+            }
+
+            // Start 1-second elapsed timer
+            timerJob?.cancel()
+            timerJob = viewModelScope.launch {
+                while (isActive && _driveLogState.value.isLogging) {
+                    val elapsed = ((System.currentTimeMillis() - nowMs).coerceAtLeast(0L)) / 1000L
+                    _driveLogState.update { it.copy(elapsedSeconds = elapsed) }
+                    delay(1000L)
+                }
+            }
+
+            appendLog("LOGGER", "Started drive log: $fileName (Start DTCs: ${startDtc?.toShortSummary() ?: "N/A"})", false)
+        }
+    }
+
+    fun markDriveEvent(eventCode: String, displayLabel: String) {
+        if (!_driveLogState.value.isLogging) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val rec = driveLogManager.recordEvent(eventCode, displayLabel)
+            val newCount = appendSnapshotToLog(eventMarker = eventCode)
+            _driveLogState.update {
+                it.copy(
+                    sampleCount = newCount,
+                    lastEventLabel = "$displayLabel (${formatDuration(rec.elapsedSeconds)})",
+                    eventHistory = it.eventHistory + rec
+                )
+            }
+            appendLog("EVENT", "$eventCode @ ${rec.elapsedSeconds}s", false)
+        }
+    }
+
+    fun stopDriveLogging() {
+        if (!_driveLogState.value.isLogging) return
+        timerJob?.cancel()
+
+        viewModelScope.launch {
+            _driveLogState.update {
+                it.copy(
+                    isLogging = false,
+                    isScanningDtcs = true,
+                    isReconnecting = false,
+                    statusNote = "Scanning Engine (7E0) & UCH (745) fault codes after drive & saving CSV..."
+                )
+            }
+
+            val conn = _connectionState.value
+            val endDtc = withContext(Dispatchers.IO) {
+                if (conn == ConnectionState.CONNECTED) {
+                    runCatching {
+                        btManager.scanAllDtcs("END") { c, r, err -> appendLog(c, r, err) }
+                    }.getOrNull()
+                } else {
+                    delay(350L)
+                    DtcScanSnapshot(
+                        phase = "END",
+                        timestampIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).format(Date()),
+                        engineUdsRaw = "5902FF (DEMO)",
+                        uchUdsRaw = "5902FF (DEMO)"
+                    )
+                }
+            }
+
+            val saved = withContext(Dispatchers.IO) {
+                driveLogManager.finishSession(endDtc)
+            }
+
+            val recent = withContext(Dispatchers.IO) {
+                driveLogManager.listRecentLogs()
+            }
+            _recentDriveLogs.value = recent
+
+            _driveLogState.update {
+                it.copy(
+                    isLogging = false,
+                    isScanningDtcs = false,
+                    endDtcSnapshot = endDtc,
+                    lastSavedLog = saved,
+                    statusNote = if (saved != null) {
+                        "Saved ${saved.sampleCount} samples to ${saved.publicDisplayPath}"
+                    } else {
+                        "Logging stopped"
+                    }
+                )
+            }
+
+            if (saved != null) {
+                appendLog("LOGGER", "Saved ${saved.fileName} (${saved.sampleCount} rows, ${saved.sizeKb} KB)", false)
+            }
+        }
+    }
+
+    fun buildGeminiPromptForLog(log: SavedDriveLog): String = driveLogManager.buildGeminiAnalysisPrompt(log)
+
+    private fun appendSnapshotToLog(eventMarker: String = ""): Int {
+        val r = _readings.value
+        val statBytes = r["ac_status_2091"]?.dataBytes
+        val statHex = statBytes?.firstOrNull()?.let { String.format(Locale.ROOT, "0x%02X", it) }
+            ?: r["ac_status_2091"]?.value?.toInt()?.let { String.format(Locale.ROOT, "0x%02X", it) }
+
+        return driveLogManager.appendRow(
+            acPressBar = r["ac_pressure_k9k"]?.value,
+            acReq = r["ac_request_k9k"]?.value?.toInt(),
+            acPerm = r["ac_permission_k9k"]?.value?.toInt(),
+            acStat2091Hex = statHex,
+            speedKmh = r["vehicle_speed"]?.value,
+            rpm = r["engine_rpm"]?.value,
+            engineLoadPct = r["engine_load"]?.value,
+            coolantC = r["coolant_temp"]?.value,
+            intakeC = r["intake_temp"]?.value,
+            voltageV = r["battery_voltage"]?.value,
+            eventMarker = eventMarker
+        )
+    }
+
+    // --- Live Polling Loops ---
 
     private fun startPollingLoop() {
         pollingJob?.cancel()
         pollingJob = viewModelScope.launch {
-            val evapCandidates = DefaultPids.getEvaporatorProbeCandidates()
-                .filter { it.modeAndPid != "22222A" }
-
             while (isActive && _connectionState.value == ConnectionState.CONNECTED) {
-                if (_isProbing.value) {
-                    delay(300L)
+                if (_isProbing.value || _driveLogState.value.isScanningDtcs) {
+                    delay(200L)
                     continue
                 }
 
-                // Poll 7E0 (Engine ECU) and ATRV first so standard & K9K values update immediately,
-                // then poll 745 (UCH) so header switching happens at most once per cycle.
                 val enabledPids = _pids.value
                     .filter { it.enabled }
                     .sortedWith(
@@ -161,8 +366,15 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                     continue
                 }
 
+                var cycleHadSuccess = false
+                var socketDropped = false
+
                 for (pid in enabledPids) {
-                    if (!isActive || _connectionState.value != ConnectionState.CONNECTED || _isProbing.value) {
+                    if (!isActive ||
+                        _connectionState.value != ConnectionState.CONNECTED ||
+                        _isProbing.value ||
+                        _driveLogState.value.isScanningDtcs
+                    ) {
                         break
                     }
                     try {
@@ -172,9 +384,8 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                             initCommand = pid.initCommand,
                             modeAndPid = pid.modeAndPid,
                             onLog = { c, r, isErr ->
-                                // Log all UDS (22xxxx) queries or errors so the user can inspect them in ECU Scanner
-                                if (pid.modeAndPid.startsWith("22") || isErr) {
-                                    appendLog("${pid.txHeader}>$c", r, isErr)
+                                if (isErr) {
+                                    appendLog("${pid.txHeader}>$c", r, true)
                                 }
                             }
                         )
@@ -184,6 +395,10 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                             FormulaEvaluator.evaluate(pid.formula, bytes)
                         } else {
                             null
+                        }
+
+                        if (evaluated != null) {
+                            cycleHadSuccess = true
                         }
 
                         updatePidReading(
@@ -201,13 +416,61 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                             bytes = emptyList(),
                             error = e.message ?: "Read error"
                         )
-                        if (e is java.io.IOException) {
-                            _connectionState.value = ConnectionState.ERROR
-                            _statusMessage.value = "Connection lost: ${e.message}"
+                        if (e is IOException) {
+                            socketDropped = true
                             break
                         }
                     }
-                    delay(50L)
+                    delay(25L)
+                }
+
+                if (socketDropped) {
+                    val device = lastConnectedDevice
+                    if (_driveLogState.value.isLogging && device != null) {
+                        _driveLogState.update {
+                            it.copy(
+                                isReconnecting = true,
+                                statusNote = "Bluetooth hiccup — Auto-reconnecting to ${device.name}..."
+                            )
+                        }
+                        appendLog("BT", "Connection dropped during drive log — attempting auto-reconnect...", true)
+                        var reconnected = false
+                        for (attempt in 1..6) {
+                            if (!isActive || !_driveLogState.value.isLogging) break
+                            delay(2500L)
+                            val reconn = btManager.connectAndInitialize(
+                                address = device.address,
+                                onLog = { c, r, err -> appendLog(c, r, err) }
+                            )
+                            if (reconn.isSuccess) {
+                                reconnected = true
+                                withContext(Dispatchers.IO) {
+                                    driveLogManager.recordEvent("BT_RECONNECTED", "Bluetooth Reconnected")
+                                    appendSnapshotToLog("BT_RECONNECTED")
+                                }
+                                _driveLogState.update {
+                                    it.copy(
+                                        isReconnecting = false,
+                                        statusNote = "Reconnected — Recording resumed seamlessly"
+                                    )
+                                }
+                                break
+                            }
+                        }
+                        if (!reconnected) {
+                            _connectionState.value = ConnectionState.ERROR
+                            _statusMessage.value = "Bluetooth lost during drive — saving collected data..."
+                            stopDriveLogging()
+                            break
+                        }
+                    } else {
+                        _connectionState.value = ConnectionState.ERROR
+                        _statusMessage.value = "Connection lost — Tap Connect OBD2 to reconnect"
+                        break
+                    }
+                } else if (cycleHadSuccess && _driveLogState.value.isLogging && !_driveLogState.value.isScanningDtcs) {
+                    val count = withContext(Dispatchers.IO) { appendSnapshotToLog() }
+                    _driveLogState.update { it.copy(sampleCount = count) }
                 }
             }
         }
@@ -217,42 +480,32 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
         pollingJob?.cancel()
         pollingJob = viewModelScope.launch {
             while (isActive && _connectionState.value == ConnectionState.DEMO_MODE) {
-                demoTick += 0.18
+                if (_driveLogState.value.isScanningDtcs) {
+                    delay(200L)
+                    continue
+                }
+                demoTick += 1.0
+                // Simulate 5-minute cooling followed by a drop-off at tick ~35 for quick demo preview
+                val simCutoff = demoTick > 35.0
                 val enabledPids = _pids.value.filter { it.enabled }
                 for (pid in enabledPids) {
-                    val simulatedVal: Double = when {
-                        pid.isPrimaryEvaporator || pid.id.startsWith("evap_") -> {
-                            4.5 + 4.2 * sin(demoTick * 0.4)
-                        }
-                        pid.id == "ac_pressure_k9k" -> {
-                            12.4 + 2.8 * sin(demoTick * 0.4)
-                        }
-                        pid.id == "ac_request_k9k" || pid.id == "ac_permission_k9k" -> {
-                            1.0
-                        }
-                        pid.id == "coolant_temp" -> {
-                            84.0 + 1.5 * sin(demoTick * 0.1)
-                        }
-                        pid.id == "intake_temp" -> {
-                            29.0 + 1.0 * sin(demoTick * 0.2)
-                        }
-                        pid.id == "engine_rpm" -> {
-                            850.0 + 15.0 * sin(demoTick)
-                        }
-                        pid.id == "battery_voltage" -> {
-                            14.18 + 0.06 * sin(demoTick * 0.7)
-                        }
-                        pid.id.contains("rail_pressure") -> {
-                            285.0 + 12.0 * sin(demoTick * 0.8)
-                        }
-                        else -> {
-                            ((pid.minValue + pid.maxValue) / 2.0) + 5.0 * sin(demoTick * 0.5)
-                        }
+                    val simulatedVal: Double = when (pid.id) {
+                        "ac_pressure_k9k" -> if (simCutoff) 5.8 else 13.2 + 2.4 * sin(demoTick * 0.2)
+                        "ac_request_k9k" -> if (simCutoff) 0.0 else 1.0
+                        "ac_permission_k9k" -> if (simCutoff) 0.0 else 1.0
+                        "ac_status_2091" -> if (simCutoff) 15.0 else 31.0
+                        "vehicle_speed" -> 52.0 + 18.0 * sin(demoTick * 0.15)
+                        "engine_load" -> 32.0 + 12.0 * abs(sin(demoTick * 0.25))
+                        "coolant_temp" -> (72.0 + demoTick * 0.2).coerceAtMost(88.0)
+                        "intake_temp" -> 28.0 + 1.5 * sin(demoTick * 0.1)
+                        "engine_rpm" -> 1850.0 + 250.0 * sin(demoTick * 0.3)
+                        "battery_voltage" -> 14.22 + 0.04 * sin(demoTick * 0.5)
+                        else -> ((pid.minValue + pid.maxValue) / 2.0) + 5.0 * sin(demoTick * 0.4)
                     }
 
-                    val simulatedByteA = (simulatedVal + 40).toInt().coerceIn(0, 255)
-                    val hexByte = String.format(Locale.ROOT, "%02X", simulatedByteA)
-                    val modePrefix = when {
+                    val rawByte = simulatedVal.toInt().coerceIn(0, 255)
+                    val hexByte = String.format(Locale.ROOT, "%02X", rawByte)
+                    val rawStr = when {
                         pid.modeAndPid == "ATRV" -> "${String.format(Locale.ROOT, "%.2f", simulatedVal)}V"
                         pid.modeAndPid.startsWith("22") -> "62" + pid.modeAndPid.drop(2) + hexByte
                         else -> "41" + pid.modeAndPid.drop(2) + hexByte
@@ -261,12 +514,17 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                     updatePidReading(
                         pidId = pid.id,
                         value = simulatedVal,
-                        rawHex = modePrefix,
-                        bytes = listOf(simulatedByteA),
+                        rawHex = rawStr,
+                        bytes = listOf(rawByte),
                         error = null
                     )
                 }
-                delay(500L)
+
+                if (_driveLogState.value.isLogging) {
+                    val count = withContext(Dispatchers.IO) { appendSnapshotToLog() }
+                    _driveLogState.update { it.copy(sampleCount = count) }
+                }
+                delay(1000L)
             }
         }
     }
@@ -328,7 +586,6 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setPrimaryEvaporatorPid(pidId: String) {
-        evapLocked = true
         val updated = _pids.value.map {
             if (it.id == pidId) {
                 it.copy(isPrimaryEvaporator = true, enabled = true)
@@ -365,12 +622,11 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetPidsToDefault() {
-        evapLocked = false
         _pids.value = repository.resetToDefaults()
         _readings.value = emptyMap()
     }
 
-    // --- Diagnostics & Evaporator PID Auto-Scanner ---
+    // --- Diagnostics & ECU Scanner ---
 
     fun probeEvaporatorCandidates() {
         if (_isProbing.value) return
@@ -382,13 +638,13 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
             for (cand in candidates) {
                 if (_connectionState.value == ConnectionState.DEMO_MODE) {
                     delay(180L)
-                    val isPrimarySim = cand.txHeader == "745" && cand.modeAndPid == "222006"
-                    val simRaw = if (isPrimarySim) "6220062D" else "NO DATA"
-                    val simTemp = if (isPrimarySim) 5.0 else null
+                    val isPrimarySim = cand.modeAndPid == "22222A"
+                    val simRaw = if (isPrimarySim) "62222A007E" else "NO DATA"
+                    val simVal = if (isPrimarySim) 12.6 else null
                     updatedResults.add(
                         cand.copy(
                             rawResponse = simRaw,
-                            decodedTempC = simTemp,
+                            decodedTempC = simVal,
                             isSuccess = isPrimarySim
                         )
                     )
@@ -420,13 +676,13 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val bytes = FormulaEvaluator.extractPayloadBytes(raw, cand.modeAndPid)
-                val temp = if (bytes != null) FormulaEvaluator.evaluate(cand.formula, bytes) else null
-                val plausible = temp != null && temp in -35.0..85.0
+                val decoded = if (bytes != null) FormulaEvaluator.evaluate(cand.formula, bytes) else null
+                val plausible = decoded != null
 
                 updatedResults.add(
                     cand.copy(
                         rawResponse = raw,
-                        decodedTempC = temp,
+                        decodedTempC = decoded,
                         isSuccess = plausible
                     )
                 )
@@ -436,10 +692,6 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Sweeps UCH (745/765) and K9K EDC17C42 (7E0/7E8) UDS 22xxxx blocks and appends any DID
-     * that returns a positive 62xxxx response so the user can see all live DIDs on their car.
-     */
     fun runDeepDidScan() {
         if (_isProbing.value) return
         viewModelScope.launch {
@@ -447,22 +699,22 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
             val deepList = DefaultPids.getDeepScanList()
             val discovered = mutableListOf<ProbeCandidateResult>()
 
-            appendLog("DEEP-SCAN", "Scanning ${deepList.size} UDS DIDs on UCH (745) & K9K (7E0)...", false)
+            appendLog("DEEP-SCAN", "Scanning ${deepList.size} UDS DIDs on K9K (7E0) & UCH (745)...", false)
 
             for ((tx, rx, pid) in deepList) {
                 if (_connectionState.value == ConnectionState.DEMO_MODE) {
                     delay(80L)
-                    if (pid == "222006" || pid == "22222A") {
+                    if (pid == "22222A" || pid == "222229") {
                         discovered.add(
                             ProbeCandidateResult(
-                                label = "FOUND: ECU $tx/$rx DID $pid (Byte A-40)",
+                                label = "FOUND: ECU $tx/$rx DID $pid",
                                 txHeader = tx,
                                 rxHeader = rx,
-                                initCommand = "1003",
+                                initCommand = if (tx == "7E0") "10C0" else "1003",
                                 modeAndPid = pid,
-                                formula = "A-40",
-                                rawResponse = "62${pid.drop(2)}2E",
-                                decodedTempC = 6.0,
+                                formula = "A",
+                                rawResponse = "62${pid.drop(2)}01",
+                                decodedTempC = 1.0,
                                 isSuccess = true
                             )
                         )
@@ -476,11 +728,12 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
                     break
                 }
 
+                val initCmd = if (tx == "7E0") "10C0" else "1003"
                 val raw = try {
                     btManager.queryPid(
                         txHeader = tx,
                         rxHeader = rx,
-                        initCommand = "1003",
+                        initCommand = initCmd,
                         modeAndPid = pid,
                         onLog = { c, r, err -> appendLog("$tx>$c", r, err) }
                     )
@@ -490,51 +743,34 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
 
                 val bytes = FormulaEvaluator.extractPayloadBytes(raw, pid)
                 if (bytes != null && bytes.isNotEmpty()) {
-                    val valA40 = FormulaEvaluator.evaluate("A-40", bytes)
-                    val val16Bit = if (bytes.size >= 2) {
-                        FormulaEvaluator.evaluate("((A*256)+B)*0.1-40", bytes)
-                    } else {
-                        null
-                    }
                     discovered.add(
                         ProbeCandidateResult(
                             label = "HIT! ECU $tx/$rx DID $pid (Bytes: ${bytes.joinToString(",")})",
                             txHeader = tx,
                             rxHeader = rx,
-                            initCommand = "1003",
+                            initCommand = initCmd,
                             modeAndPid = pid,
-                            formula = "A-40",
-                            rawResponse = buildString {
-                                append(raw.replace("\n", " "))
-                                if (valA40 != null) append(" | A-40=${valA40}°C")
-                                if (val16Bit != null) append(" | 16b=${String.format(Locale.ROOT, "%.1f", val16Bit)}°C")
-                            },
-                            decodedTempC = valA40,
+                            formula = "A",
+                            rawResponse = raw.replace("\n", " "),
+                            decodedTempC = bytes.first().toDouble(),
                             isSuccess = true
                         )
                     )
                     _probeResults.value = discovered.toList()
                 }
             }
-
-            if (discovered.isEmpty()) {
-                appendLog("DEEP-SCAN", "Completed. Check terminal log below for raw ECU responses.", false)
-            } else {
-                appendLog("DEEP-SCAN", "Found ${discovered.size} responding UDS DIDs!", false)
-            }
             _isProbing.value = false
         }
     }
 
     fun applyProbeCandidateAsPrimary(candidate: ProbeCandidateResult) {
-        evapLocked = true
         val currentPrimary = _pids.value.firstOrNull { it.isPrimaryEvaporator }
             ?: _pids.value.firstOrNull()
 
         if (currentPrimary != null) {
             saveOrUpdatePid(
                 currentPrimary.copy(
-                    name = "AC Evaporator (${candidate.txHeader}/${candidate.modeAndPid})",
+                    name = "A/C Monitor (${candidate.txHeader}/${candidate.modeAndPid})",
                     txHeader = candidate.txHeader,
                     rxHeader = candidate.rxHeader,
                     initCommand = candidate.initCommand,
@@ -603,9 +839,21 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        timerJob?.cancel()
         pollingJob?.cancel()
+        if (_driveLogState.value.isLogging) {
+            runCatching { driveLogManager.finishSession(null) }
+        }
         viewModelScope.launch {
             btManager.disconnect()
+        }
+    }
+
+    companion object {
+        fun formatDuration(seconds: Long): String {
+            val mins = seconds / 60L
+            val secs = seconds % 60L
+            return String.format(Locale.ROOT, "%02d:%02d", mins, secs)
         }
     }
 }
