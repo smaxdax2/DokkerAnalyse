@@ -1,0 +1,3 @@
+{
+  "install": "gradle :app:dependencies --configuration debugUnitTestRuntimeClasspath --no-daemon -q"
+}
